@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Totem Acuidar</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;cursor:none}
+video{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+#idle{position:fixed;inset:0;display:none;place-items:center;text-align:center;color:#cfe3e6;background:radial-gradient(circle at 50% 40%,#0f4c5c,#04161b);font:20px system-ui,sans-serif}
+#idle h1{font-size:clamp(40px,8vw,80px);color:#fff;margin:0 0 8px}
+#info{position:fixed;left:12px;bottom:10px;color:#fff8;font:13px system-ui,sans-serif;display:none}
+</style></head><body>
+<video id="pv" playsinline></video>
+<div id="idle"><div><h1>Acuidar</h1><p id="msg">Carregando vídeos…</p></div></div>
+<div id="info"></div>
+<script>
+{
+const SUPA='https://nmwmuqvzkicvlhoihuyj.supabase.co';
+const KEY='sb_publishable_yEObwDpRjCNfHVvOZwPPkg_2SQVBclN';
+const pv=document.getElementById('pv'),idle=document.getElementById('idle'),msg=document.getElementById('msg');
+const pub=a=>SUPA+'/storage/v1/object/public/videos/'+a.split('/').map(encodeURIComponent).join('/');
+const hoje=()=>{const d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};
+const noAr=v=>{const h=hoje();return v.ativo&&(!v.inicio||h>=v.inicio)&&(!v.fim||h<=v.fim)};
+let vids=[],curId=null,timer=null;
+const mem=new Map();
+
+/* lista salva no aparelho, para funcionar sem internet */
+try{vids=JSON.parse(localStorage.getItem('acuidar_lista')||'[]')}catch(e){}
+
+/* vídeos salvos no aparelho (IndexedDB), com reserva em memória */
+let dbp=null;
+function idb(){if(dbp)return dbp;dbp=new Promise(res=>{try{const r=indexedDB.open('acuidar_totem',1);r.onupgradeneeded=()=>r.result.createObjectStore('v');r.onsuccess=()=>res(r.result);r.onerror=()=>res(null)}catch(e){res(null)}});return dbp}
+async function idbGet(k){const d=await idb();if(!d)return null;return new Promise(res=>{try{const q=d.transaction('v').objectStore('v').get(k);q.onsuccess=()=>res(q.result||null);q.onerror=()=>res(null)}catch(e){res(null)}})}
+async function idbPut(k,b){const d=await idb();if(!d)return;try{d.transaction('v','readwrite').objectStore('v').put(b,k)}catch(e){}}
+async function idbLimpa(manter){const d=await idb();if(!d)return;try{const st=d.transaction('v','readwrite').objectStore('v');const q=st.getAllKeys();q.onsuccess=()=>{for(const k of q.result)if(!manter.has(k))st.delete(k)}}catch(e){}}
+async function garante(v){
+  if(mem.has(v.arquivo))return;
+  let b=await idbGet(v.arquivo);
+  if(!b){try{const r=await fetch(pub(v.arquivo));if(!r.ok)return;b=await r.blob();idbPut(v.arquivo,b)}catch(e){return}}
+  mem.set(v.arquivo,URL.createObjectURL(b));
+}
+let baixando=false;
+async function baixaTodos(){if(baixando)return;baixando=true;try{for(const v of vids.filter(noAr))await garante(v)}finally{baixando=false}}
+
+async function atualiza(){
+  try{
+    const r=await fetch(SUPA+'/rest/v1/videos?select=*&order=ordem.asc',{headers:{apikey:KEY},cache:'no-store'});
+    if(!r.ok)throw 0;const j=await r.json();if(!Array.isArray(j))throw 0;
+    vids=j;try{localStorage.setItem('acuidar_lista',JSON.stringify(j))}catch(e){}
+    const manter=new Set(j.map(v=>v.arquivo));idbLimpa(manter);
+    for(const[k,u]of mem)if(!manter.has(k)){URL.revokeObjectURL(u);mem.delete(k)}
+  }catch(e){}
+  baixaTodos();
+  if(!curId)proximo();
+}
+
+function proximo(){
+  clearTimeout(timer);
+  const l=vids.filter(noAr);
+  if(!l.length){curId=null;pv.removeAttribute('src');pv.load();idle.style.display='grid';msg.textContent='Nenhum vídeo no ar no momento.';timer=setTimeout(proximo,30e3);return}
+  idle.style.display='none';
+  const i=l.findIndex(v=>v.id===curId),v=l[(i+1)%l.length];curId=v.id;
+  const u=mem.get(v.arquivo)||pub(v.arquivo);
+  if(pv.getAttribute('src')===u)pv.currentTime=0;else pv.src=u;
+  pv.muted=false;
+  pv.play().catch(()=>{pv.muted=true;pv.play().catch(()=>{timer=setTimeout(proximo,5e3)})});
+  timer=setTimeout(proximo,((v.duracao||60)+30)*1e3);
+  sinal(v.titulo);
+}
+pv.addEventListener('ended',proximo);
+pv.addEventListener('error',()=>{if(pv.getAttribute('src')){clearTimeout(timer);timer=setTimeout(proximo,3e3)}});
+
+let ultimo=0;
+async function sinal(tit){
+  if(Date.now()-ultimo<110e3)return;ultimo=Date.now();
+  try{await fetch(SUPA+'/rest/v1/totem_status',{method:'POST',headers:{apikey:KEY,'Content-Type':'application/json',Prefer:'resolution=merge-duplicates,return=minimal'},body:JSON.stringify({id:'principal',ultimo_sinal:new Date().toISOString(),tocando:(tit||'').slice(0,120),videos_no_ar:vids.filter(noAr).length})})}catch(e){}
+}
+setInterval(()=>sinal(vids.find(v=>v.id===curId)?.titulo),120e3);
+setInterval(atualiza,60e3);
+try{navigator.wakeLock&&navigator.wakeLock.request('screen').catch(()=>{})}catch(e){}
+document.addEventListener('click',()=>{pv.muted=false;pv.play().catch(()=>{})});
+if(vids.length)proximo();
+atualiza();
+}
+</script>
+</body></html>
